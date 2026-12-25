@@ -6,7 +6,7 @@ license = "MIT"
 default-run = "Mewtion"
 
 [dependencies]
-iced = "0.14"
+iced = { version = "0.14", features = ["smol"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [

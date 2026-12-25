@@ -3,9 +3,12 @@
 use iced::font::{Family, Weight};
 use iced::widget::{button, column, container, row, slider, text, text_input, toggler};
 use iced::window;
-use iced::{Alignment, Background, Border, Color, Element, Font, Length, Size, Task, Theme};
+use iced::{
+    Alignment, Background, Border, Color, Element, Font, Length, Size, Subscription, Task, Theme,
+};
 use std::collections::HashSet;
 use std::fs;
+use std::io::{BufRead, BufReader, ErrorKind};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
@@ -78,6 +81,7 @@ pub fn main() -> iced::Result {
         .theme(|_state: &SettingsApp| Theme::Dark)
         .default_font(FONT_SEGOE)
         .antialiasing(true)
+        .subscription(SettingsApp::subscription)
         .window(win_settings)
         .run()
 }
@@ -431,7 +435,18 @@ fn open_external_url(url: &str) {
     });
 }
 
+fn is_running_packaged() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(|s| s.to_ascii_lowercase()))
+        .map(|s| s.contains("\\windowsapps\\"))
+        .unwrap_or(false)
+}
+
 fn is_autostart_enabled() -> bool {
+    if is_running_packaged() {
+        return false;
+    }
     if let Ok(output) = new_silent_command("reg")
         .args([
             "query",
@@ -497,19 +512,79 @@ fn extract_ipv4_tokens(text: &str) -> Vec<Ipv4Addr> {
     out
 }
 
-fn probe_port_8765(ip: Ipv4Addr, timeout_ms: u64) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeResult {
+    Streaming,
+    Busy,
+    ClosedImmediately,
+    Unreachable(ErrorKind),
+}
+
+fn looks_like_mewtion_sample(line: &str) -> bool {
+    let parts: Vec<&str> = line.trim().split(',').collect();
+    if parts.len() == 6 {
+        parts
+            .iter()
+            .all(|p| p.trim().parse::<f32>().map(f32::is_finite).unwrap_or(false))
+    } else if parts.len() == 12 {
+        parts.chunks_exact(2).all(|pair| {
+            format!("{}.{}", pair[0].trim(), pair[1].trim())
+                .parse::<f32>()
+                .map(f32::is_finite)
+                .unwrap_or(false)
+        })
+    } else {
+        false
+    }
+}
+
+fn probe_mewtion_stream(ip: Ipv4Addr, connect_timeout_ms: u64, read_timeout_ms: u64) -> ProbeResult {
     let addr = SocketAddr::V4(SocketAddrV4::new(ip, 8765));
-    TcpStream::connect_timeout(&addr, Duration::from_millis(timeout_ms)).is_ok()
+    let stream = match TcpStream::connect_timeout(&addr, Duration::from_millis(connect_timeout_ms)) {
+        Ok(s) => s,
+        Err(e) => return ProbeResult::Unreachable(e.kind()),
+    };
+
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(read_timeout_ms)));
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    match reader.read_line(&mut line) {
+        Ok(0) => ProbeResult::ClosedImmediately,
+        Ok(_) if looks_like_mewtion_sample(&line) => ProbeResult::Streaming,
+        Ok(_) => ProbeResult::ClosedImmediately,
+        Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+            ProbeResult::Busy
+        }
+        Err(e) => ProbeResult::Unreachable(e.kind()),
+    }
+}
+
+fn currently_connected_ip() -> Option<String> {
+    let status = read_sensor_status();
+    let rest = status.strip_prefix("Connected to Phone (")?;
+    let host_port = rest.strip_suffix(')')?;
+    Some(sanitize_ip_input(host_port))
 }
 
 /// Smart discovery that checks:
-/// 1. ADB USB (`127.0.0.1:8765`)
-/// 2. All IPv4 Default Gateways (handles multi-line IPv6+IPv4 `ipconfig` output on Windows 11)
-/// 3. All `arp -a` neighbor IPs on port 8765
-/// 4. Parallel 32-thread scan of active private `/24` subnets for any phone running `Mewtion-Android` on port 8765!
+/// 1. Already-connected phone stream (avoids colliding with Android's single-client socket)
+/// 2. ADB USB (`127.0.0.1:8765`) — verified by reading an actual sensor frame so an idle `adb forward` never false-positives
+/// 3. All IPv4 Default Gateways (handles multi-line IPv6+IPv4 `ipconfig` output on Windows 11)
+/// 4. All `arp -a` neighbor IPs on port 8765
+/// 5. Parallel 32-thread scan of active private `/24` subnets for any phone running `Mewtion-Android` on port 8765!
 fn discover_phone_on_network() -> (Option<String>, String) {
+    if let Some(active_ip) = currently_connected_ip() {
+        return (
+            Some(active_ip.clone()),
+            format!("Already connected to phone at {active_ip}:8765!"),
+        );
+    }
+
     let _ = run_adb_forward();
-    if probe_port_8765(Ipv4Addr::new(127, 0, 0, 1), 180) {
+    if matches!(
+        probe_mewtion_stream(Ipv4Addr::new(127, 0, 0, 1), 180, 350),
+        ProbeResult::Streaming
+    ) {
         return (
             Some("127.0.0.1".to_string()),
             "Found phone over USB (127.0.0.1:8765) & connected!".to_string(),
@@ -587,7 +662,10 @@ fn discover_phone_on_network() -> (Option<String>, String) {
     for ip in priority_ips {
         let found_ref = found_priority.clone();
         handles.push(std::thread::spawn(move || {
-            if probe_port_8765(ip, 250) {
+            if matches!(
+                probe_mewtion_stream(ip, 250, 350),
+                ProbeResult::Streaming | ProbeResult::Busy
+            ) {
                 let mut guard = found_ref.lock().unwrap();
                 if guard.is_none() {
                     *guard = Some(ip);
@@ -606,7 +684,7 @@ fn discover_phone_on_network() -> (Option<String>, String) {
         );
     }
 
-    // 2. Scan active /24 subnet(s) in parallel (32 worker threads, 200ms timeout)
+    // 2. Scan active /24 subnet(s) in parallel (32 worker threads, 200ms connect timeout)
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
     for s in local_subnets.iter().take(2) {
@@ -636,7 +714,10 @@ fn discover_phone_on_network() -> (Option<String>, String) {
                 let Some(ip) = next_ip else {
                     break;
                 };
-                if probe_port_8765(ip, 200) {
+                if matches!(
+                    probe_mewtion_stream(ip, 200, 300),
+                    ProbeResult::Streaming | ProbeResult::Busy
+                ) {
                     let mut guard = f.lock().unwrap();
                     if guard.is_none() {
                         *guard = Some(ip);
@@ -849,6 +930,7 @@ struct SharedBgState {
     sensor_status: String,
     discovered_ip: Option<String>,
     pending_toast: Option<String>,
+    scanning: bool,
 }
 
 struct SettingsApp {
@@ -869,6 +951,7 @@ struct SettingsApp {
     autostart_windows: bool,
     phone_ip: String,
     overlay_running: bool,
+    is_scanning: bool,
     sensor_status: String,
     status_message: String,
     bg_state: Arc<Mutex<SharedBgState>>,
@@ -884,6 +967,7 @@ impl Default for SettingsApp {
             sensor_status: initial_status.clone(),
             discovered_ip: None,
             pending_toast: None,
+            scanning: false,
         }));
         let bg_clone = bg_state.clone();
 
@@ -915,6 +999,7 @@ impl Default for SettingsApp {
             autostart_windows: is_autostart_enabled(),
             phone_ip: "127.0.0.1".to_string(),
             overlay_running: initial_running,
+            is_scanning: false,
             sensor_status: initial_status,
             status_message: "Changes apply automatically in real time".to_string(),
             bg_state,
@@ -1001,17 +1086,23 @@ pub enum Message {
     AutoDetectPhone,
     TestConnection,
     RefreshStatus,
+    Tick,
     ToggleOverlay(bool),
     ResetDefaults,
     OpenUrl(&'static str),
 }
 
 impl SettingsApp {
+    fn subscription(&self) -> Subscription<Message> {
+        iced::time::every(Duration::from_millis(700)).map(|_| Message::Tick)
+    }
+
     fn sync_background_status(&mut self) {
         let mut apply_discovered: Option<String> = None;
         if let Ok(mut guard) = self.bg_state.try_lock() {
             self.overlay_running = guard.overlay_running;
             self.sensor_status = guard.sensor_status.clone();
+            self.is_scanning = guard.scanning;
             if let Some(ip) = guard.discovered_ip.take() {
                 apply_discovered = Some(ip);
             }
@@ -1124,7 +1215,10 @@ impl SettingsApp {
                 });
             }
             Message::AutostartChanged(val) => {
-                if set_autostart_enabled(val) {
+                if is_running_packaged() {
+                    self.status_message =
+                        "Manage startup in Windows Settings -> Apps -> Startup".to_string();
+                } else if set_autostart_enabled(val) {
                     self.autostart_windows = val;
                     self.status_message = if val {
                         "Enabled Mewtion on Windows Startup".to_string()
@@ -1165,8 +1259,15 @@ impl SettingsApp {
                 });
             }
             Message::AutoDetectPhone => {
+                if self.is_scanning {
+                    return Task::none();
+                }
                 ensure_overlay_running();
                 self.overlay_running = true;
+                self.is_scanning = true;
+                if let Ok(mut guard) = self.bg_state.lock() {
+                    guard.scanning = true;
+                }
                 if self.sensor_source == SensorSourcePref::BuiltIn {
                     self.sensor_source = SensorSourcePref::Auto;
                 }
@@ -1180,6 +1281,7 @@ impl SettingsApp {
                             guard.discovered_ip = Some(ip);
                         }
                         guard.pending_toast = Some(msg);
+                        guard.scanning = false;
                     }
                 });
             }
@@ -1187,19 +1289,28 @@ impl SettingsApp {
                 ensure_overlay_running();
                 self.overlay_running = true;
                 let target = sanitize_ip_input(&self.phone_ip);
+                if currently_connected_ip().as_deref() == Some(target.as_str()) {
+                    self.status_message =
+                        format!("Connected! {target}:8765 is actively streaming sensor data");
+                    return Task::none();
+                }
                 self.status_message = format!("Testing TCP connection to {target}:8765...");
                 let bg_clone = self.bg_state.clone();
                 std::thread::spawn(move || {
                     let addr_str = format!("{target}:8765");
                     let result_msg = if let Ok(ip) = target.parse::<Ipv4Addr>() {
-                        let sock = SocketAddr::V4(SocketAddrV4::new(ip, 8765));
-                        match TcpStream::connect_timeout(&sock, Duration::from_millis(1200)) {
-                            Ok(_) => format!(
-                                "Success! {addr_str} is open & streaming sensor data"
+                        match probe_mewtion_stream(ip, 1200, 500) {
+                            ProbeResult::Streaming => {
+                                format!("Success! {addr_str} is open & streaming live sensor data")
+                            }
+                            ProbeResult::Busy => format!(
+                                "{addr_str} accepted connection (already streaming to Mewtion)"
                             ),
-                            Err(e) => format!(
-                                "Cannot reach {addr_str} ({}) — ensure Mewtion-Android is open",
-                                e.kind()
+                            ProbeResult::ClosedImmediately => format!(
+                                "{addr_str} closed immediately — open Mewtion-Android on your phone"
+                            ),
+                            ProbeResult::Unreachable(kind) => format!(
+                                "Cannot reach {addr_str} ({kind}) — ensure Mewtion-Android is open"
                             ),
                         }
                     } else {
@@ -1214,6 +1325,7 @@ impl SettingsApp {
                 self.overlay_running = is_overlay_running();
                 self.sensor_status = read_sensor_status();
             }
+            Message::Tick => {}
             Message::ToggleOverlay(should_run) => {
                 self.overlay_running = should_run;
                 if !should_run {
@@ -1554,10 +1666,14 @@ impl SettingsApp {
                     .spacing(2)
                     .width(Length::Fill),
                     button(
-                        text("Auto-Find Phone")
-                            .font(FONT_SEGOE_SEMIBOLD)
-                            .size(12)
-                            .color(ACCENT_DARK_TEXT)
+                        text(if self.is_scanning {
+                            "Scanning..."
+                        } else {
+                            "Auto-Find Phone"
+                        })
+                        .font(FONT_SEGOE_SEMIBOLD)
+                        .size(12)
+                        .color(ACCENT_DARK_TEXT),
                     )
                     .on_press(Message::AutoDetectPhone)
                     .padding([7, 14])

@@ -54,6 +54,7 @@ struct AppState {
     paused: bool,
     was_simulating: bool,
     last_phone_sample_tick: Option<u32>,
+    ticks_since_sample: u32,
 }
 
 impl AppState {
@@ -71,6 +72,7 @@ impl AppState {
             paused: false,
             was_simulating,
             last_phone_sample_tick: None,
+            ticks_since_sample: 0,
         }
     }
 
@@ -86,6 +88,7 @@ impl AppState {
         &mut self,
         receiver: &std::sync::mpsc::Receiver<(SampleOrigin, MotionSample)>,
         shared_ip: &Arc<Mutex<String>>,
+        shared_source: &Arc<Mutex<String>>,
         width: f64,
         height: f64,
     ) -> ((f32, f32, f32), Vec<dotview::Dot>) {
@@ -96,10 +99,15 @@ impl AppState {
         if self.tick_count % 10 == 0 {
             self.config = MewtionConfig::load();
 
-            // Push any IP changes live to the network thread
+            // Push any IP or sensor source changes live to the network thread
             if let Ok(mut locked_ip) = shared_ip.lock() {
                 if *locked_ip != self.config.phone_ip {
                     *locked_ip = self.config.phone_ip.clone();
+                }
+            }
+            if let Ok(mut locked_source) = shared_source.lock() {
+                if *locked_source != self.config.sensor_source {
+                    *locked_source = self.config.sensor_source.clone();
                 }
             }
         }
@@ -168,6 +176,7 @@ impl AppState {
         }
 
         if self.config.simulate_motion {
+            self.ticks_since_sample = 0;
             // Smooth figure-8 synthetic vehicle motion so users can test at a desk
             let t = (self.tick_count as f64) * 0.04;
             let sim_ax = (t.sin() * 2.2) as f32;
@@ -175,16 +184,21 @@ impl AppState {
             let (tx, ty) = self.config.transform_axes(sim_ax, sim_ay);
             self.target_x = ((tx / current_sens) as f64).clamp(-1.0, 1.0);
             self.target_y = ((ty / current_sens) as f64).clamp(-1.0, 1.0);
-        } else if !received_sample {
-            // Gently decay target toward 0 when no new sample arrived this tick
-            // so a disconnected sensor never leaves dots drifting indefinitely.
-            self.target_x *= 0.90;
-            self.target_y *= 0.90;
-            if self.target_x.abs() < 0.005 {
-                self.target_x = 0.0;
-            }
-            if self.target_y.abs() < 0.005 {
-                self.target_y = 0.0;
+        } else if received_sample {
+            self.ticks_since_sample = 0;
+        } else {
+            self.ticks_since_sample = self.ticks_since_sample.saturating_add(1);
+            // Allow a brief grace window (~64 ms) between ~50-60 Hz sensor packets before decaying,
+            // while still gently returning to 0 if the sensor stream disconnects.
+            if self.ticks_since_sample >= 4 {
+                self.target_x *= 0.90;
+                self.target_y *= 0.90;
+                if self.target_x.abs() < 0.005 {
+                    self.target_x = 0.0;
+                }
+                if self.target_y.abs() < 0.005 {
+                    self.target_y = 0.0;
+                }
             }
         }
 
@@ -315,6 +329,7 @@ mod win_app {
     use std::os::windows::process::CommandExt;
     use std::path::PathBuf;
     use std::process::Command;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{
         ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
@@ -330,16 +345,18 @@ mod win_app {
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
         DispatchMessageW, GetCursorPos, GetSystemMetrics, KillTimer, LoadCursorW, LoadIconW,
-        PeekMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
+        PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
         SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, WaitMessage, HICON,
         HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG,
         PM_REMOVE, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
         SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
         SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND,
-        WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_QUIT, WM_RBUTTONUP, WM_TIMER,
+        WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_NULL, WM_QUIT, WM_RBUTTONUP, WM_TIMER,
         WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
         WS_EX_TRANSPARENT, WS_POPUP,
     };
+
+    static DISPLAY_CHANGED: AtomicBool = AtomicBool::new(false);
 
     const TIMER_ID_FRAME: usize = 1;
     const WM_TRAYICON: u32 = WM_APP + 1;
@@ -459,6 +476,8 @@ mod win_app {
             hwnd,
             None,
         );
+        // Ensure clicking outside the tray popup dismisses it reliably (Win32 KB135788)
+        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(hmenu);
     }
 
@@ -469,6 +488,10 @@ mod win_app {
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
+            WM_DISPLAYCHANGE => {
+                DISPLAY_CHANGED.store(true, Ordering::Relaxed);
+                LRESULT(0)
+            }
             WM_DESTROY => {
                 remove_tray_icon(hwnd);
                 let _ = KillTimer(hwnd, TIMER_ID_FRAME);
@@ -540,6 +563,8 @@ mod win_app {
             add_tray_icon(hwnd, app_icon);
 
             let shared_ip = Arc::new(Mutex::new(loaded_config.phone_ip.clone()));
+            let shared_source = Arc::new(Mutex::new(loaded_config.sensor_source.clone()));
+            let win_sensor_desc: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
             let mut state = AppState::new(loaded_config);
 
             let mut dot_view =
@@ -548,21 +573,32 @@ mod win_app {
             let (sender, receiver) =
                 std::sync::mpsc::channel::<(SampleOrigin, MotionSample)>();
             let tcp_shared_ip = shared_ip.clone();
+            let tcp_shared_source = shared_source.clone();
+            let tcp_win_sensor_desc = win_sensor_desc.clone();
             let tcp_sender = sender.clone();
 
             // Always run the TCP phone bridge thread so connecting an Android phone over
             // Wi-Fi, Hotspot, or USB (ADB) always works even on laptops with built-in/dummy HID sensors.
             std::thread::spawn(move || {
-                tcp::run_tcp_bridge_blocking(tcp_shared_ip, move |sample| {
-                    let _ = tcp_sender.send((SampleOrigin::PhoneTcp, sample));
-                });
+                tcp::run_tcp_bridge_blocking(
+                    tcp_shared_ip,
+                    tcp_shared_source,
+                    tcp_win_sensor_desc,
+                    move |sample| {
+                        let _ = tcp_sender.send((SampleOrigin::PhoneTcp, sample));
+                    },
+                );
             });
 
             // Also poll built-in Windows sensors if the hardware exposes them.
+            let win_desc_writer = win_sensor_desc.clone();
             std::thread::spawn(move || {
                 if let Some(source) = win_sensor::WinSensorSource::discover() {
                     let desc = source.describe();
                     println!("Mewtion: discovered built-in Windows sensors ({desc})");
+                    if let Ok(mut guard) = win_desc_writer.lock() {
+                        *guard = Some(desc);
+                    }
                     win_sensor::run_win_sensor_blocking(source, move |sample| {
                         let _ = sender.send((SampleOrigin::WinSensor, sample));
                     });
@@ -617,38 +653,18 @@ mod win_app {
                         continue;
                     }
 
-                    if msg.message == WM_DISPLAYCHANGE {
-                        let (nx, ny, nw, nh) = target_bounds(&active_monitor_mode);
-                        if nx != screen_x || ny != screen_y || nw != screen_w || nh != screen_h {
-                            screen_x = nx;
-                            screen_y = ny;
-                            screen_w = nw;
-                            screen_h = nh;
-                            let _ = SetWindowPos(
-                                hwnd,
-                                HWND_TOPMOST,
-                                screen_x,
-                                screen_y,
-                                screen_w,
-                                screen_h,
-                                SWP_NOACTIVATE,
-                            );
-                            if let Some(new_view) = DotView::new(screen_w, screen_h) {
-                                dot_view = new_view;
-                            }
-                        }
-                    }
-
                     if msg.message == WM_TIMER && msg.wParam.0 == TIMER_ID_FRAME {
                         let (color, dots) = state.step(
                             &receiver,
                             &shared_ip,
+                            &shared_source,
                             dot_view.width() as f64,
                             dot_view.height() as f64,
                         );
 
-                        // Check if monitor mode changed in mewtion_config.txt
-                        if state.config.monitor_mode != active_monitor_mode {
+                        // Check if monitor mode changed in mewtion_config.txt or Windows display geometry changed
+                        let display_changed = DISPLAY_CHANGED.swap(false, Ordering::Relaxed);
+                        if display_changed || state.config.monitor_mode != active_monitor_mode {
                             active_monitor_mode = state.config.monitor_mode.clone();
                             let (nx, ny, nw, nh) = target_bounds(&active_monitor_mode);
                             if nx != screen_x || ny != screen_y || nw != screen_w || nh != screen_h
@@ -722,23 +738,24 @@ mod tests {
         let mut state = AppState::new(cfg);
         let (_tx, rx) = std::sync::mpsc::channel::<(SampleOrigin, MotionSample)>();
         let shared_ip = Arc::new(Mutex::new("127.0.0.1".to_string()));
+        let shared_source = Arc::new(Mutex::new("Auto".to_string()));
 
         let mut max_dots = 0;
         for _ in 0..8 {
-            let (_color, dots) = state.step(&rx, &shared_ip, 1920.0, 1080.0);
+            let (_color, dots) = state.step(&rx, &shared_ip, &shared_source, 1920.0, 1080.0);
             max_dots = max_dots.max(dots.len());
         }
         assert!(max_dots > 0, "Expected simulated motion to spawn dots");
 
         // Turning off simulate_motion should immediately reset velocity and clear non-anchor particles
         state.config.simulate_motion = false;
-        let (_color, after_stop_dots) = state.step(&rx, &shared_ip, 1920.0, 1080.0);
+        let (_color, after_stop_dots) = state.step(&rx, &shared_ip, &shared_source, 1920.0, 1080.0);
         assert_eq!(state.current_x, 0.0);
         assert_eq!(state.current_y, 0.0);
         assert!(after_stop_dots.len() <= 20);
 
         state.paused = true;
-        let (_color, paused_dots) = state.step(&rx, &shared_ip, 1920.0, 1080.0);
+        let (_color, paused_dots) = state.step(&rx, &shared_ip, &shared_source, 1920.0, 1080.0);
         assert!(paused_dots.is_empty(), "Expected paused state to return zero dots");
     }
 }
